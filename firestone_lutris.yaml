@@ -62,15 +62,21 @@ script:
         start "battlenet" "C:\Program Files (x86)\Battle.net\Battle.net Launcher.exe"
 
   - write_file:
-      file: $GAMEDIR/firestoneapp-handler.sh
+      file: $GAMEDIR/run-in-prefix.sh
       content: |
         #!/usr/bin/env bash
-        # Opens firestoneapp:// links in Firestone Standalone. Uses the Wine prefix this
-        # script lives in and whatever Wine version Lutris currently has configured for
-        # it, so changing the Wine version in Lutris also changes it here.
+        # Runs a Windows program in the Wine prefix this script lives in, the way Lutris
+        # runs Firestone: same Wine version, DLL overrides, esync/fsync and environment
+        # variables, so changing them in Lutris also changes them here.
+        # Usage: run-in-prefix.sh PROGRAM [ARGS...]
+        # PROGRAM can be a Linux path or a Windows one, e.g. 'C:\Program Files\...\x.exe'
         # NOTE: Lutris substitutes its own variables (GAMEDIR, HOME, USER, INPUT, ...)
         # when writing this file, so only use lowercase variable names here.
-        exe='C:\Program Files\Firestone Standalone\Firestone Standalone.exe'
+        if [ "$#" -lt 1 ] || [ "$1" = -h ] || [ "$1" = --help ]; then
+          echo "Usage: $(basename "$0") PROGRAM [ARGS...]"
+          echo "Runs PROGRAM in this Wine prefix with the Wine settings Lutris uses for Firestone"
+          [ "$#" -ge 1 ]; exit
+        fi
         prefix="$(dirname "$(readlink -f "$0")")"
         home_dir=~
         lutris_dirs=(
@@ -79,19 +85,6 @@ script:
           "$home_dir/.var/app/net.lutris.Lutris/data/lutris"
           "$home_dir/.var/app/net.lutris.Lutris/config/lutris"
         )
-        exec >"$prefix/firestoneapp-handler.log" 2>&1
-        # Don't log the link itself, it contains the login token
-        echo "[$(date '+%F %T')] opening a firestoneapp:// link"
-
-        # Any web page can open firestoneapp:// links, so only pass on exactly one link
-        # and nothing that could split it into extra arguments for Firestone (Electron
-        # deep link argument injection, e.g. a quote followed by --gpu-launcher=...).
-        url="${1:-}"
-        if [ "$#" -ne 1 ] || [[ "${url,,}" != firestoneapp://* ]] ||
-          [[ "$url" == *[[:space:][:cntrl:]\"\\]* ]]; then
-          echo "Refusing to open: expected a single firestoneapp:// link without spaces, quotes or backslashes"
-          exit 1
-        fi
 
         # yaml_get FILE SECTION KEY: print a value from a Lutris config (e.g. wine version)
         yaml_get() {
@@ -119,6 +112,14 @@ script:
               if (value == "disabled") value = ""
               print name "=" value
             }' "$1"
+        }
+
+        # fail MESSAGE: print MESSAGE, and also show it when not run from a terminal
+        fail() {
+          echo "$1" >&2
+          [ -t 2 ] || ! command -v notify-send >/dev/null ||
+            notify-send "Firestone (Wine)" "$1"
+          exit 1
         }
 
         # Find the Lutris game config using this prefix. Firestone shares its prefix with
@@ -179,12 +180,12 @@ script:
           wine_cmd=("$(command -v wine)")
         fi
         echo "wine version: ${wine_version:-unset}, using: ${wine_cmd[*]}"
-        if [ ! -x "${wine_cmd[0]}" ]; then
-          echo "No usable wine found"
-          command -v notify-send >/dev/null &&
-            notify-send "Firestone link handler" "No usable Wine found, see $prefix/firestoneapp-handler.log"
-          exit 1
-        fi
+        [ -x "${wine_cmd[0]}" ] || fail "No usable Wine found for $prefix"
+
+        # Environment variables set in Lutris (System options -> Environment variables)
+        while IFS= read -r variable; do
+          [[ "${variable%%=*}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] && export "$variable"
+        done < <(yaml_map "$game_config" system env)
 
         arch="$(yaml_get "$game_config" game arch)"
         overrides="winemenubuilder="
@@ -194,9 +195,181 @@ script:
         if [ "$(wine_option esync)" = false ]; then export WINEESYNC=0 PROTON_NO_ESYNC=1; else export WINEESYNC=1; fi
         if [ "$(wine_option fsync)" = false ]; then export WINEFSYNC=0 PROTON_NO_FSYNC=1; else export WINEFSYNC=1; fi
 
-        exec "${wine_cmd[@]}" "$exe" "$url"
+        exec "${wine_cmd[@]}" "$@"
+
+  - chmodx: $GAMEDIR/run-in-prefix.sh
+
+  - write_file:
+      file: $GAMEDIR/firestoneapp-handler.sh
+      content: |
+        #!/usr/bin/env bash
+        # Opens firestoneapp:// links in Firestone Standalone, running it with
+        # run-in-prefix.sh so it uses the Wine settings Lutris has for it.
+        # NOTE: Lutris substitutes its own variables (GAMEDIR, HOME, USER, INPUT, ...)
+        # when writing this file, so only use lowercase variable names here.
+        exe='C:\Program Files\Firestone Standalone\Firestone Standalone.exe'
+        prefix="$(dirname "$(readlink -f "$0")")"
+        exec >"$prefix/firestoneapp-handler.log" 2>&1
+        # Don't log the link itself, it contains the login token
+        echo "[$(date '+%F %T')] opening a firestoneapp:// link"
+
+        # Any web page can open firestoneapp:// links, so only pass on exactly one link
+        # and nothing that could split it into extra arguments for Firestone (Electron
+        # deep link argument injection, e.g. a quote followed by --gpu-launcher=...).
+        url="${1:-}"
+        if [ "$#" -ne 1 ] || [[ "${url,,}" != firestoneapp://* ]] ||
+          [[ "$url" == *[[:space:][:cntrl:]\"\\]* ]]; then
+          echo "Refusing to open: expected a single firestoneapp:// link without spaces, quotes or backslashes"
+          exit 1
+        fi
+
+        exec "$prefix/run-in-prefix.sh" "$exe" "$url"
 
   - chmodx: $GAMEDIR/firestoneapp-handler.sh
+
+  - write_file:
+      file: $GAMEDIR/update-firestone.sh
+      content: |
+        #!/usr/bin/env bash
+        # Updates Firestone Standalone in the Wine prefix this script lives in:
+        # - gets the latest installer, reusing it if Firestone's updater already downloaded it
+        # - moves the current installation aside to "Firestone Standalone <timestamp>" and
+        #   deletes old ones, keeping the newest 5 and any less than a week old
+        # - runs the installer with run-in-prefix.sh
+        # Usage: update-firestone.sh
+        # NOTE: Lutris substitutes its own variables (GAMEDIR, HOME, USER, INPUT, ...)
+        # when writing this file, so only use lowercase variable names here.
+        set -uo pipefail
+        prefix="$(dirname "$(readlink -f "$0")")"
+        program_files="$prefix/drive_c/Program Files"
+        install_name="Firestone Standalone"
+        updates_url="https://www.firestoneapp.com/updates"
+        keep_count=5
+        keep_days=7
+
+        die() { echo "Error: $*" >&2; exit 1; }
+
+        # fetch URL FILE
+        fetch() {
+          if command -v curl >/dev/null; then
+            curl -fL --retry 2 --progress-bar -o "$2" "$1"
+          elif command -v wget >/dev/null; then
+            wget -O "$2" "$1"
+          else
+            die "curl or wget is needed to download the update"
+          fi
+        }
+
+        # yml_value FILE KEY: print a top level value from latest.yml
+        yml_value() {
+          awk -v key="$2" 'index($0, key ":") == 1 {
+              value = substr($0, length(key) + 2)
+              gsub(/^[ \t]+|[ \t\r]+$/, "", value); gsub(/^["\047]|["\047]$/, "", value)
+              print value; exit
+            }' "$1"
+        }
+
+        # sha512_base64 FILE: the checksum in the format latest.yml uses, empty if no tool for it
+        sha512_base64() {
+          if command -v openssl >/dev/null; then
+            openssl dgst -sha512 -binary "$1" | base64 -w0
+          elif command -v python3 >/dev/null; then
+            python3 -c 'import base64, hashlib, sys
+        print(base64.b64encode(hashlib.sha512(open(sys.argv[1], "rb").read()).digest()).decode())' "$1"
+          fi
+        }
+
+        # matches_checksum FILE: whether FILE is the installer latest.yml describes
+        matches_checksum() {
+          local actual
+          actual="$(sha512_base64 "$1")"
+          if [ -z "$actual" ]; then
+            echo "Warning: openssl or python3 is needed to verify the installer, skipping the check" >&2
+            return 0
+          fi
+          [ "$actual" = "$sha512" ]
+        }
+
+        [ -d "$prefix/drive_c" ] || die "$prefix doesn't look like a Wine prefix"
+        if pgrep -f 'Firestone Standalone[\\/]Firestone Standalone\.exe' >/dev/null; then
+          die "Firestone is running, close it (right click the tray icon -> Quit) and try again"
+        fi
+
+        tmp_dir="$(mktemp -d)" || die "Couldn't create a temporary folder"
+        trap 'rm -rf "$tmp_dir"' EXIT
+        installer="$tmp_dir/Firestone Standalone.exe"
+
+        # 1. Get the latest installer. Done before touching the installation, so a failed
+        # download leaves the current version working.
+        fetch "$updates_url/latest.yml" "$tmp_dir/latest.yml" || die "Couldn't get $updates_url/latest.yml"
+        version="$(yml_value "$tmp_dir/latest.yml" version)"
+        file_name="$(yml_value "$tmp_dir/latest.yml" path)"
+        sha512="$(yml_value "$tmp_dir/latest.yml" sha512)"
+        name_pattern='^[A-Za-z0-9][A-Za-z0-9 ._()-]*\.exe$'
+        [[ "$file_name" =~ $name_pattern ]] || die "Unexpected installer name in latest.yml: '$file_name'"
+        [ -n "$sha512" ] || die "No checksum in latest.yml"
+        echo "Latest version: ${version:-unknown} ($file_name)"
+
+        # Firestone's own updater may have downloaded it already (the user folder varies)
+        for pending in "$prefix"/drive_c/users/*/AppData/Local/firestone-standalone-updater/pending/"$file_name"; do
+          [ -f "$pending" ] || continue
+          if matches_checksum "$pending"; then
+            echo "Using the installer already downloaded by Firestone: $pending"
+            cp "$pending" "$installer" || die "Couldn't copy $pending"
+            break
+          fi
+          echo "Ignoring $pending, its checksum doesn't match"
+        done
+        if [ ! -f "$installer" ]; then
+          echo "Downloading $updates_url/$file_name"
+          fetch "$updates_url/${file_name// /%20}" "$installer" || die "Download failed"
+          matches_checksum "$installer" || die "The downloaded installer's checksum doesn't match latest.yml"
+        fi
+
+        # 2. Move the current installation aside
+        if [ -d "$program_files/$install_name" ]; then
+          backup="$install_name $(date '+%Y-%m-%d_%H-%M-%S')"
+          mv "$program_files/$install_name" "$program_files/$backup" || die "Couldn't rename $program_files/$install_name"
+          echo "Moved the current installation to $program_files/$backup"
+        fi
+
+        # 3. Delete old installations, keeping the newest $keep_count and any newer than $keep_days days
+        backups=()
+        for dir in "$program_files/$install_name "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]_[0-9][0-9]-[0-9][0-9]-[0-9][0-9]; do
+          [ -d "$dir" ] && backups+=("$dir")
+        done
+        cutoff="$(date -d "-$keep_days days" +%s)"
+        count=0
+        # The timestamp format sorts by age, newest first after reversing
+        while IFS= read -r dir; do
+          count=$((count + 1))
+          [ "$count" -le "$keep_count" ] && continue
+          stamp="${dir##*"$install_name "}"
+          time_part="${stamp#*_}"
+          backup_time="$(date -d "${stamp%_*} ${time_part//-/:}" +%s 2>/dev/null)" || continue
+          if [ "$backup_time" -lt "$cutoff" ]; then
+            echo "Deleting old installation $dir"
+            rm -rf -- "$dir"
+          fi
+        done < <([ "${#backups[@]}" -gt 0 ] && printf '%s\n' "${backups[@]}" | sort -r)
+
+        # 4. Install
+        echo "Running the installer:"
+        echo "- Select the option to install it for Anyone who uses this computer (all users)"
+        echo "- Uncheck Run Firestone Standalone before clicking finish"
+        "$prefix/run-in-prefix.sh" "$installer"
+        status=$?
+
+        if [ -f "$program_files/$install_name/Firestone Standalone.exe" ]; then
+          echo "Firestone ${version:-} is installed"
+        else
+          echo "Firestone doesn't seem to be installed (installer exit code $status)."
+          [ -n "${backup:-}" ] &&
+            echo "To go back to the previous version, rename \"$program_files/$backup\" to \"$program_files/$install_name\""
+          exit 1
+        fi
+
+  - chmodx: $GAMEDIR/update-firestone.sh
 
   - write_file:
       file: $GAMEDIR/firestoneapp-handler.desktop

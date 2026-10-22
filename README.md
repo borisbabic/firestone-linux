@@ -61,10 +61,33 @@ Notes:
 - Start Firestone from Lutris before clicking the login link. The handler starts Firestone if it isn't running, but without the rest of the Lutris launch environment.
 - If you move the prefix, run `register-firestoneapp-handler.sh` from the new location again, since the `.desktop` entry has the script's path in it.
 
+## Updating
+Close Firestone, then run `update-firestone.sh` from the prefix (right click Firestone -> Browse files) or if your game is installed to `~/Games/firestone` then 
+```bash
+~/Games/firestone/update-firestone.sh
+```
+
+
+When prompted install it for all users and uncheck Run Firestone Standalone, as when first installing
+
+If you don't have update-firestone.sh because you used an older version of the installer you can copy it from `firestone_lutris.yaml` and then `chmod +x` it
+
+
+### Running other programs in the prefix
+```bash
+~/Games/firestone/run-in-prefix.sh ~/Downloads/some-installer.exe
+~/Games/firestone/run-in-prefix.sh 'C:\Program Files\Firestone Standalone\Firestone Standalone.exe'
+```
+
+If you installed with an older version of the yaml, these scripts are missing. Reinstall, or copy them out of `firestone_lutris.yaml` into the prefix (you can also replace `firestoneapp-handler.sh`, which now needs `run-in-prefix.sh`, and add `update-firestone.sh`).
+
+
 ## Troubleshooting
 ### Clicking log in doesn't do anything
 You may need to manually open the link, it's https://www.firestoneapp.com/login
 ### Can't Update
+Run `update-firestone.sh`, see [Updating](#updating).
+
 If you're getting an issue with updating that the installer is detecting that firestone is running when it's not then download the new version manually, rename the exe to `Firestone Standalone.exe` then in Lutris click on the Firestone install and select `Run EXE inside Wine prefix` and install it for all users in the installer
 
 ![Screenshot showing the Run EXE option in the menu next to the wine icon](https://forums.lutris.net/uploads/default/original/2X/7/7e40460edeaa0aa3d39c9b7810bd2c763f83d48a.png)
